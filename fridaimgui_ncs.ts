@@ -2470,6 +2470,8 @@ Il2Cpp.perform(() => {
 	// something is switched on (or needs restoring).
 	function ncsTick() {
 		if (!ncsPCCls) return;
+		// multiplayer: movement stays normal no matter what set it (menu, REPL ncs.state)
+		if (NET.tripped && ncsActive()) { NCS.speed.v = 1; NCS.jump.v = 1; NCS.lowGrav.v = false; NCS.noclip.v = false; }
 		const now = Date.now();
 		if (now < ncs.nextApply) return;
 		ncs.nextApply = now + 250;
@@ -2514,6 +2516,11 @@ Il2Cpp.perform(() => {
 			text("HVRPlayerController not found - this tab is for NightclubSimulater.", [1, 0.45, 0.5, 1]);
 			return;
 		}
+		if (NET.tripped) {
+			text("Off in multiplayer - " + NET.reason, NET_WARN);
+			text("Movement mods and Fly come back on their own when you're solo.", C.TextDisabled);
+			return;
+		}
 		if (collapsingHeader("Movement", true)) {
 			sliderFloat("Walk Speed", NCS.speed, 1, 5, 1);
 			sliderFloat("Jump Power", NCS.jump, 1, 5, 1);
@@ -2550,6 +2557,8 @@ Il2Cpp.perform(() => {
 		impls?: { method: any; addr: any }[];
 		timers?: { kind: "t" | "i"; id: any }[];
 		cleanup?: (() => void)[];
+		gen?: number;          // bumped on every (re)load; async work from an older load is dropped
+		guardHeld?: boolean;   // switched off by the network guard - comes back on when you're solo
 	}
 
 	let hookOwner: Plugin | null = null;
@@ -2680,18 +2689,42 @@ Il2Cpp.perform(() => {
 			onDisable: (fn: any) => { if (typeof fn === "function") pl.cleanup!.push(fn); },
 			props: (defs: any[]) => makeProps(pl, Array.isArray(defs) ? defs : []),
 		};
+		// Work a plugin schedules (Il2Cpp.perform blocks, timers) only runs while this exact load is
+		// still on - so switching it off (or the network guard doing it) can't be undone by a late
+		// callback re-installing hooks.
+		const gen = pl.gen = (pl.gen ?? 0) + 1;
+		const live = () => pl.enabled !== false && pl.gen === gen;
 		const pIl2Cpp = new Proxy(Il2Cpp, { get(t: any, k: any) {
-			if (k === "perform") return (block: any, flag?: any) => t.perform(() => withOwner(pl, block), flag);
+			if (k === "perform") return (block: any, flag?: any) => t.perform(() => { if (live()) return withOwner(pl, block); }, flag);
 			return Reflect.get(t, k, t);
 		} });
-		const pSetTimeout = (fn: any, ms?: number, ...a: any[]) => { const id = setTimeout(() => { if (pl.enabled) withOwner(pl, () => fn(...a)); }, ms); pl.timers!.push({ kind: "t", id }); return id; };
-		const pSetInterval = (fn: any, ms?: number, ...a: any[]) => { const id = setInterval(() => { if (pl.enabled) withOwner(pl, () => fn(...a)); }, ms); pl.timers!.push({ kind: "i", id }); return id; };
-		const pMain = (fn: any, ms?: number) => (globalThis as any).__imguiMain(() => { if (pl.enabled) withOwner(pl, fn); }, ms);
+		const pSetTimeout = (fn: any, ms?: number, ...a: any[]) => { const id = setTimeout(() => { if (live()) withOwner(pl, () => fn(...a)); }, ms); pl.timers!.push({ kind: "t", id }); return id; };
+		const pSetInterval = (fn: any, ms?: number, ...a: any[]) => { const id = setInterval(() => { if (live()) withOwner(pl, () => fn(...a)); }, ms); pl.timers!.push({ kind: "i", id }); return id; };
+		const pMain = (fn: any, ms?: number) => (globalThis as any).__imguiMain(() => { if (live()) withOwner(pl, fn); }, ms);
+		// Each plugin gets its own Interceptor that records what it hooks, so Off (and the network
+		// guard) can remove Interceptor.attach/replace hooks too - this Frida won't let the global
+		// Interceptor be wrapped, which used to leave those hooks behind.
+		const pInterceptor = new Proxy({} as any, { get(_t: any, k: any) {
+			const I = Interceptor as any;
+			if (k === "attach") return (target: any, cb: any, data?: any) => {
+				const l = data === undefined ? I.attach(target, cb) : I.attach(target, cb, data);
+				if (pl.attaches && !pl.attaches.includes(l)) pl.attaches.push(l);
+				return l;
+			};
+			if (k === "replace" || k === "replaceFast") return (target: any, rep: any, data?: any) => {
+				const r = data === undefined ? I[k](target, rep) : I[k](target, rep, data);
+				if (pl.replaced) pl.replaced.push(target);
+				return r;
+			};
+			if (k === "detachAll") return () => { for (const l of (pl.attaches ?? []).splice(0)) { try { l.detach(); } catch {} } };
+			const v = I[k];
+			return typeof v === "function" ? v.bind(I) : v;
+		} });
 		try {
 			const fn = new Function("tab", "onFrame", "onDisable", "props", "log", "notify", "ref", "ui", "plugin", "console", "mainThread",
-				"Il2Cpp", "setTimeout", "setInterval", "clearTimeout", "clearInterval", code);
+				"Il2Cpp", "setTimeout", "setInterval", "clearTimeout", "clearInterval", "Interceptor", code);
 			withOwner(pl, () => fn(api.tab, api.onFrame, api.onDisable, api.props, push, notify, ref, ui, api, pconsole, pMain,
-				pIl2Cpp, pSetTimeout, pSetInterval, clearTimeout, clearInterval));
+				pIl2Cpp, pSetTimeout, pSetInterval, clearTimeout, clearInterval, pInterceptor));
 			pl.status = "loaded";
 		} catch (e) {
 			pl.status = "error: " + e;
@@ -2726,13 +2759,24 @@ Il2Cpp.perform(() => {
 		if (pl.code !== undefined) { runPlugin(pl, pl.code); log("plugin on: " + pl.file + " - " + pl.status); }
 	}
 	function setPlugin(pl: Plugin, on: boolean) {
-		(globalThis as any).__imguiMain(() => { on ? enablePlugin(pl) : disablePlugin(pl); if (pl.toggle) pl.toggle.v = !!pl.enabled; });
+		if (!on) pl.guardHeld = false;   // you switched it off yourself - the guard won't bring it back
+		(globalThis as any).__imguiMain(() => {
+			if (on && NET.tripped) {
+				pl.guardHeld = true;
+				if (pl.toggle) pl.toggle.v = false;
+				notify(pl.name + " stays off in multiplayer - it comes on when you're solo");
+				return;
+			}
+			on ? enablePlugin(pl) : disablePlugin(pl);
+			if (pl.toggle) pl.toggle.v = !!pl.enabled;
+		});
 	}
 	// The built-in fly.js loads the first time you switch Fly on (from the menu, on the game thread),
 	// so loading the menu itself installs nothing beyond the universal build's hooks.
 	const builtinState: { [k: string]: string } = { "fly.js": "not loaded - loads when you turn it on" };
 	function loadBuiltin(file: "fly.js"): boolean {
 		if (pluginList.some(p => p.builtin && p.file === file)) return true;
+		if (NET.tripped) { notify("Fly is off in multiplayer - it works when you're solo"); return false; }
 		const pl: Plugin = { name: "Fly", file, builtin: true, status: "loading", logs: [], draw: null, frame: null, fails: 0 };
 		pluginList.push(pl);
 		log("loading built-in " + file);
@@ -2762,7 +2806,16 @@ Il2Cpp.perform(() => {
 			catch (e) { pluginList.push({ name: f, file: f, builtin: false, status: "can't read: " + e, logs: [], draw: null, frame: null, fails: 0 }); continue; }
 			const pl: Plugin = { name: f.replace(/\.js$/i, "").replace(/^\d+_/, ""), file: f, builtin: false, status: "loading", logs: [], draw: null, frame: null, fails: 0 };
 			pluginList.push(pl);
-			(globalThis as any).__imguiMain(() => runPlugin(pl, code));
+			(globalThis as any).__imguiMain(() => {
+				// loaded the menu inside a lobby with other people: keep it parked until you're solo
+				if (netBlocking()) {
+					pl.code = code; pl.enabled = false; pl.guardHeld = true;
+					pl.status = "held - multiplayer session (runs when you're solo)";
+					log("plugin held (multiplayer): " + pl.file);
+					return;
+				}
+				runPlugin(pl, code);
+			});
 			added++;
 		}
 		log("plugins: " + added + " loaded from " + pluginDir);
@@ -2866,6 +2919,10 @@ Il2Cpp.perform(() => {
 	function pluginsTab() {
 		const list = filePlugins();
 		text("Folder: " + (pluginDir || "resolving..."), C.TextDisabled);
+		if (NET.tripped) {
+			text("Multiplayer - plugins are off: " + NET.reason, NET_WARN);
+			text("They come back on by themselves once you're solo.", C.TextDisabled);
+		}
 		if (button("Load New Plugins")) { requestScan(); notify("Scanning plugins folder"); }
 		sameLine(); if (button("All On")) for (const pl of list) setPlugin(pl, true);
 		sameLine(); if (button("All Off")) for (const pl of list) setPlugin(pl, false);
@@ -2914,6 +2971,200 @@ Il2Cpp.perform(() => {
 	};
 	const filePlugins = () => pluginList.filter(p => !p.builtin && !p.status.startsWith("skipped"));
 	(globalThis as any).ncs = { state: NCS, reset: ncsReset, load: (f: "fly.js") => loadBuiltin(f) };
+
+	// ══════════════════════════════════════════════════════════════════════════
+	//  NETWORK GUARD - plugins + movement mods only run while you're solo.
+	//  NCS is networked with Photon Fusion. The moment it starts joining or leaving a session
+	//  (NetworkRunner.StartGame / Shutdown) every plugin is switched off on the spot - before the
+	//  lobby loads or tears down - and NCS MODS movement + Fly go back to normal. They stay off
+	//  while the session has other players in it, and come back by themselves once you've been
+	//  solo for a few seconds. The plain menu keeps working the whole time.
+	// ══════════════════════════════════════════════════════════════════════════
+	const NET_POLL_MS = 500, NET_POLL_TRIPPED_MS = 1000;
+	const NET_HOLD_MS = 6000;      // a join / leave keeps everything off at least this long
+	const NET_RELEASE_MS = 4000;   // then it has to look solo this long before plugins come back
+	const NET_WARN = [1, 0.75, 0.35, 1];
+	const NET = {
+		tripped: false, reason: "not checked yet", seen: "not checked yet",
+		holdUntil: 0, soloSince: 0, nextPoll: 0, polled: false, transitions: 0, hooks: [] as string[],
+		savedMods: null as null | { speed: number; jump: number; lowGrav: boolean; noclip: boolean }, flyWasOn: false,
+	};
+	const netRunnerCls = findClassAnywhere("Fusion.NetworkRunner");
+	const netGet = (k: any, name: string): any => { try { return k ? (k.tryMethod(name, 0) ?? null) : null; } catch { return null; } };
+	const netRM = {
+		running: netGet(netRunnerCls, "get_IsRunning"), single: netGet(netRunnerCls, "get_IsSinglePlayer"),
+		mode: netGet(netRunnerCls, "get_GameMode"), session: netGet(netRunnerCls, "get_SessionInfo"),
+	};
+	let netSM: { valid: any; players: any; max: any; name: any } | null = null;
+	function netCall(m: any, o: any): any {
+		if (!m || !o) return undefined;
+		try { const b = bindTo(m, o); return b ? b.invoke() : undefined; } catch { return undefined; }
+	}
+	function netNum(v: any): number {
+		if (typeof v === "number") return v;
+		if (typeof v === "boolean") return v ? 1 : 0;
+		if (v && typeof v.field === "function") { try { return netNum(v.field("value__").value); } catch {} }
+		if (v && v.handle) { try { return v.handle.readS32(); } catch {} }
+		return NaN;
+	}
+	// the Fusion session's own player count (what Photon says is in the room)
+	function netSession(r: any): { players: number; max: number; name: string } | null {
+		const si = netCall(netRM.session, r);
+		if (!si || (typeof si.isNull === "function" && si.isNull())) return null;
+		if (!netSM) {
+			const k = si.class ?? (si.type ? si.type.class : null);
+			netSM = { valid: netGet(k, "get_IsValid"), players: netGet(k, "get_PlayerCount"), max: netGet(k, "get_MaxPlayers"), name: netGet(k, "get_Name") };
+		}
+		if (netSM.valid && netCall(netSM.valid, si) === false) return null;
+		const players = netNum(netCall(netSM.players, si)), max = netNum(netCall(netSM.max, si));
+		if (!isFinite(players)) return null;
+		let name = "";
+		try { const s = netCall(netSM.name, si); if (s && s.content != null) name = String(s.content); } catch {}
+		return { players, max: isFinite(max) ? max : -1, name };
+	}
+	// fallback when the session count can't be read: how many player models are in the scene
+	let netModelCls: any = undefined;
+	function netModelCount(): number {
+		if (netModelCls === undefined) {
+			let k = findClassAnywhere("MTFrame.Contents.GamePlayer.NCSPlayerGameModel");
+			if (!k && asmCS) { try { for (const c of asmCS.classes) if (c.name === "NCSPlayerGameModel") { k = c; break; } } catch {} }
+			if (k) { try { if (!k.isSubclassOf(UEObject, false)) k = null; } catch {} }
+			netModelCls = k ?? null;
+		}
+		if (!netModelCls || !findAllM) return -1;
+		try { const arr = findAllM.invoke(netModelCls.type.object); return arr ? arr.length : -1; } catch { return -1; }
+	}
+	function netDetect(): { mp: boolean; why: string } {
+		const seen: string[] = [];
+		let mp = false, why = "";
+		const flag = (w: string) => { mp = true; if (!why) why = w; };
+		if (!netRunnerCls) {
+			const n = netModelCount();
+			seen.push("no Fusion runner class - " + (n >= 0 ? n + " player model(s)" : "can't count players"));
+			if (n > 1) flag(n + " players in the lobby");
+		} else {
+			let live = 0;
+			for (const r of objectsOf(netRunnerCls)) {
+				if (netRM.running && netCall(netRM.running, r) === false) continue;
+				live++;
+				let single = netRM.single ? netCall(netRM.single, r) : undefined;
+				if (typeof single !== "boolean" && netRM.mode) { const m = netNum(netCall(netRM.mode, r)); if (isFinite(m)) single = m === 1; }   // GameMode.Single = 1
+				if (single === true) { seen.push("single-player session"); continue; }
+				const s = netSession(r);
+				if (s) {
+					seen.push("online session" + (s.name ? " '" + s.name + "'" : "") + " - " + s.players + "/" + (s.max > 0 ? s.max : "?") + " players");
+					if (s.players > 1) flag(s.players + " players in the session");
+					continue;
+				}
+				const n = netModelCount();
+				seen.push("online session - " + (n >= 0 ? n + " player model(s)" : "player count unknown"));
+				if (n > 1) flag(n + " players in the lobby");
+				else if (n < 0) flag("online session (can't count players)");
+			}
+			if (!live) seen.push("offline (no running session)");
+		}
+		NET.seen = seen.join("; ");
+		return { mp, why: why || "solo" };
+	}
+	function netTrip(why: string) {
+		NET.tripped = true; NET.reason = why; NET.soloSince = 0;
+		let n = 0;
+		for (const pl of pluginList) {
+			if (pl.builtin || pl.status.startsWith("skipped") || !pl.enabled) continue;
+			pl.guardHeld = true;
+			try { disablePlugin(pl); } catch (e) { errOnce("network guard: " + pl.file, e); }
+			pl.status = "off - multiplayer (back on when you're solo)";
+			if (pl.toggle) pl.toggle.v = false;
+			n++;
+		}
+		if (ncsActive()) {
+			NET.savedMods = { speed: NCS.speed.v, jump: NCS.jump.v, lowGrav: NCS.lowGrav.v, noclip: NCS.noclip.v };
+			NCS.speed.v = 1; NCS.jump.v = 1; NCS.lowGrav.v = false; NCS.noclip.v = false; ncs.nextApply = 0;
+		}
+		if (FLY.on.v) { NET.flyWasOn = true; FLY.on.v = false; }
+		const M = (globalThis as any).Mods;
+		if (M) { try { M.panic(); } catch (e) { errOnce("network guard: fly", e); } }
+		log("network guard: " + why + " - " + n + " plugin(s) off" + (NET.savedMods ? ", movement mods reset" : "") + (NET.flyWasOn ? ", fly off" : ""));
+		notify("Multiplayer: plugins off (" + why + ")", 4);
+	}
+	function netRelease() {
+		NET.tripped = false; NET.reason = "solo"; NET.soloSince = 0;
+		let n = 0;
+		for (const pl of pluginList) {
+			if (!pl.guardHeld) continue;
+			pl.guardHeld = false;
+			try { enablePlugin(pl); n++; } catch (e) { errOnce("network guard: " + pl.file, e); }
+			if (pl.toggle) pl.toggle.v = !!pl.enabled;
+		}
+		if (NET.savedMods) {
+			const s = NET.savedMods; NET.savedMods = null;
+			NCS.speed.v = s.speed; NCS.jump.v = s.jump; NCS.lowGrav.v = s.lowGrav; NCS.noclip.v = s.noclip; ncs.nextApply = 0;
+		}
+		if (NET.flyWasOn) {
+			NET.flyWasOn = false;
+			const M = (globalThis as any).Mods;
+			if (M) { try { M.speed(FLY.speed.v); M.noclip(FLY.noclip.v); M.gaze(FLY.gaze.v); M.fly(true); FLY.on.v = true; } catch (e) { errOnce("network guard: fly", e); } }
+		}
+		log("network guard: solo - " + n + " plugin(s) back on");
+		notify("Solo: plugins back on", 3);
+	}
+	function netPoll() {
+		NET.polled = true;
+		let d: { mp: boolean; why: string };
+		try { d = netDetect(); } catch (e) { errOnce("network guard", e); return; }
+		const now = Date.now();
+		if (d.mp) { NET.soloSince = 0; if (!NET.tripped) netTrip(d.why); else NET.reason = d.why; return; }
+		if (!NET.tripped || now < NET.holdUntil) return;      // not tripped, or still inside a join / leave
+		if (!NET.soloSince) { NET.soloSince = now; NET.reason = "solo again - plugins back in a few seconds"; }
+		if (now - NET.soloSince >= NET_RELEASE_MS) netRelease();
+	}
+	function netGuardTick() {
+		const now = Date.now();
+		if (now < NET.nextPoll) return;
+		NET.nextPoll = now + (NET.tripped ? NET_POLL_TRIPPED_MS : NET_POLL_MS);
+		netPoll();
+	}
+	function netBlocking(): boolean {
+		if (!NET.polled) netPoll();
+		return NET.tripped;
+	}
+	// A join or leave switches everything off right here, synchronously - on the game's own call,
+	// before Fusion loads the lobby or tears it down - instead of waiting for the next menu frame.
+	function netTransition(what: string) {
+		NET.transitions++;
+		NET.holdUntil = Date.now() + NET_HOLD_MS; NET.soloSince = 0;
+		if (NET.tripped) { NET.reason = what; return; }
+		try { netTrip(what); } catch (e) { errOnce("network guard", e); }
+	}
+	(function netHookTransitions() {
+		if (!netRunnerCls) { log("network guard: Fusion.NetworkRunner not found - only counting player models"); return; }
+		const done = new Set<string>();
+		for (const m of netRunnerCls.methods) {
+			if (m.name !== "StartGame" && m.name !== "Shutdown") continue;
+			let va: any = null;
+			try { va = m.virtualAddress; } catch {}
+			if (!va || va.isNull() || done.has(String(va))) continue;
+			done.add(String(va));
+			const what = m.name === "StartGame" ? "joining a session" : "leaving a session";
+			try {
+				Interceptor.attach(va, { onEnter() { netTransition(what); } });
+				NET.hooks.push(m.name + "/" + m.parameterCount);
+			} catch (e) { log("network guard: can't hook NetworkRunner." + m.name + " (" + e + ")"); }
+		}
+		log("network guard: watching " + (NET.hooks.length ? "NetworkRunner." + NET.hooks.join(", NetworkRunner.") : "no join/leave calls") +
+			" - plugins + movement mods only run while you're solo");
+	})();
+	(globalThis as any).netguard = () => {
+		(globalThis as any).__imguiMain(() => {
+			try { netPoll(); } catch {}
+			const held = pluginList.filter(p => p.guardHeld).map(p => p.file);
+			console.log("[imgui] network guard: " + (NET.tripped ? "MULTIPLAYER - plugins off (" + NET.reason + ")" : "solo - plugins allowed") +
+				"\n  sees: " + NET.seen +
+				"\n  Fusion: " + (netRunnerCls ? "yes" : "no") + "  hooks: " + (NET.hooks.join(", ") || "none") + "  joins/leaves seen: " + NET.transitions +
+				"\n  held plugins: " + (held.join(", ") || "none"));
+		});
+		return "checking on the next frame...";
+	};
 
 	const setSize = ref(MENU_SIZE), setWidth = ref(style.width), setLaser = ref(SHOW_LASER), setHold = ref(MENU_HOLD_X ? 0 : 1);
 	const setRounding = ref(style.rounding), setTabH = ref(style.pageMode), setWrist = ref(WRIST_MENU ? 0 : 1);
@@ -4107,6 +4358,7 @@ Il2Cpp.perform(() => {
 		if (setPattern.v && !patternTried) patternStep(2);
 		if (!greeted) { greeted = true; notify(MENU_TITLE + " loaded"); }
 		try { onUpdate(); } catch (e) { errOnce("onUpdate", e); }
+		try { netGuardTick(); } catch (e) { errOnce("network guard", e); }
 		try { ncsTick(); } catch (e) { errOnce("NCS mods", e); }
 		if (sbPending) { try { sbPoll(); } catch (e) { errOnce("soundboard", e); sbPending = null; } }
 		if (mic.until && Date.now() > mic.until) { try { micRestore(); } catch (e) { errOnce("mic restore", e); } }

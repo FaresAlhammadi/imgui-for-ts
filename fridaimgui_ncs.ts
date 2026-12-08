@@ -2980,7 +2980,8 @@ Il2Cpp.perform(() => {
 	//  while the session has other players in it, and come back by themselves once you've been
 	//  solo for a few seconds. The plain menu keeps working the whole time.
 	// ══════════════════════════════════════════════════════════════════════════
-	const NET_POLL_MS = 500, NET_POLL_TRIPPED_MS = 1000;
+	const NET_POLL_MS = 1000, NET_POLL_TRIPPED_MS = 2000;
+	const NET_FIND_MS = 4000;      // heavy FindObjectsOfType scans run at most this often (main-thread cost)
 	const NET_HOLD_MS = 6000;      // a join / leave keeps everything off at least this long
 	const NET_RELEASE_MS = 4000;   // then it has to look solo this long before plugins come back
 	const NET_WARN = [1, 0.75, 0.35, 1];
@@ -2988,6 +2989,7 @@ Il2Cpp.perform(() => {
 		tripped: false, reason: "not checked yet", seen: "not checked yet",
 		holdUntil: 0, soloSince: 0, nextPoll: 0, polled: false, transitions: 0, hooks: [] as string[],
 		savedMods: null as null | { speed: number; jump: number; lowGrav: boolean; noclip: boolean }, flyWasOn: false,
+		runner: null as any, lastFind: 0, modelCount: -1, modelAt: 0,
 	};
 	const netRunnerCls = findClassAnywhere("Fusion.NetworkRunner");
 	const netGet = (k: any, name: string): any => { try { return k ? (k.tryMethod(name, 0) ?? null) : null; } catch { return null; } };
@@ -3022,7 +3024,25 @@ Il2Cpp.perform(() => {
 		try { const s = netCall(netSM.name, si); if (s && s.content != null) name = String(s.content); } catch {}
 		return { players, max: isFinite(max) ? max : -1, name };
 	}
-	// fallback when the session count can't be read: how many player models are in the scene
+	// The running NetworkRunner, cached. While a session is live we reuse it every poll and read its
+	// player count directly (cheap). FindObjectsOfType (heavy, main-thread) only runs to FIND a runner
+	// when we don't have a live one, and at most every NET_FIND_MS - so a full lobby isn't re-scanned
+	// every second, which was adding main-thread load exactly when the game is heaviest.
+	function netActiveRunner(): any {
+		const r = NET.runner;
+		if (r && alive(r) && (!netRM.running || netCall(netRM.running, r) !== false)) return r;
+		NET.runner = null;
+		const now = Date.now();
+		if (now < NET.lastFind) return null;
+		NET.lastFind = now + NET_FIND_MS;
+		for (const cand of objectsOf(netRunnerCls)) {
+			if (netRM.running && netCall(netRM.running, cand) === false) continue;
+			NET.runner = keep(cand);
+			return NET.runner;
+		}
+		return null;
+	}
+	// fallback when the session count can't be read: how many player models are in the scene (throttled)
 	let netModelCls: any = undefined;
 	function netModelCount(): number {
 		if (netModelCls === undefined) {
@@ -3032,7 +3052,12 @@ Il2Cpp.perform(() => {
 			netModelCls = k ?? null;
 		}
 		if (!netModelCls || !findAllM) return -1;
-		try { const arr = findAllM.invoke(netModelCls.type.object); return arr ? arr.length : -1; } catch { return -1; }
+		const now = Date.now();
+		if (now < NET.modelAt) return NET.modelCount;
+		NET.modelAt = now + NET_FIND_MS;
+		try { const arr = findAllM.invoke(netModelCls.type.object); NET.modelCount = arr ? arr.length : -1; }
+		catch { NET.modelCount = -1; }
+		return NET.modelCount;
 	}
 	function netDetect(): { mp: boolean; why: string } {
 		const seen: string[] = [];
@@ -3043,25 +3068,27 @@ Il2Cpp.perform(() => {
 			seen.push("no Fusion runner class - " + (n >= 0 ? n + " player model(s)" : "can't count players"));
 			if (n > 1) flag(n + " players in the lobby");
 		} else {
-			let live = 0;
-			for (const r of objectsOf(netRunnerCls)) {
-				if (netRM.running && netCall(netRM.running, r) === false) continue;
-				live++;
+			const r = netActiveRunner();
+			if (!r) {
+				seen.push("offline (no running session)");
+			} else {
 				let single = netRM.single ? netCall(netRM.single, r) : undefined;
 				if (typeof single !== "boolean" && netRM.mode) { const m = netNum(netCall(netRM.mode, r)); if (isFinite(m)) single = m === 1; }   // GameMode.Single = 1
-				if (single === true) { seen.push("single-player session"); continue; }
-				const s = netSession(r);
-				if (s) {
-					seen.push("online session" + (s.name ? " '" + s.name + "'" : "") + " - " + s.players + "/" + (s.max > 0 ? s.max : "?") + " players");
-					if (s.players > 1) flag(s.players + " players in the session");
-					continue;
+				if (single === true) {
+					seen.push("single-player session");
+				} else {
+					const s = netSession(r);
+					if (s) {
+						seen.push("online session" + (s.name ? " '" + s.name + "'" : "") + " - " + s.players + "/" + (s.max > 0 ? s.max : "?") + " players");
+						if (s.players > 1) flag(s.players + " players in the session");
+					} else {
+						const n = netModelCount();
+						seen.push("online session - " + (n >= 0 ? n + " player model(s)" : "player count unknown"));
+						if (n > 1) flag(n + " players in the lobby");
+						else if (n < 0) flag("online session (can't count players)");
+					}
 				}
-				const n = netModelCount();
-				seen.push("online session - " + (n >= 0 ? n + " player model(s)" : "player count unknown"));
-				if (n > 1) flag(n + " players in the lobby");
-				else if (n < 0) flag("online session (can't count players)");
 			}
-			if (!live) seen.push("offline (no running session)");
 		}
 		NET.seen = seen.join("; ");
 		return { mp, why: why || "solo" };
